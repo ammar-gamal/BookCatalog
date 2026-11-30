@@ -63,6 +63,7 @@ resource database 'Microsoft.Sql/servers/databases@2025-01-01' = {
   }
 }
 
+output sqlServerName string = sqlServer.name
 output sqlServerFqdn string = sqlServer.properties.fullyQualifiedDomainName
 output identityPrincipalId string = sqlServer.identity.principalId
 output databaseName string = database.name

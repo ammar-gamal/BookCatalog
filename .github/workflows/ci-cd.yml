@@ -103,6 +103,7 @@ jobs:
         runs-on: ubuntu-latest
         outputs:
           sqlServerFqdn: ${{ steps.provision.outputs.sqlServerFqdn }}
+          sqlServerName: ${{ steps.provision.outputs.sqlServerName}}
           databaseName: ${{ steps.provision.outputs.databaseName }}
           connectionString: ${{ steps.provision.outputs.connectionString }}
         needs: docker
@@ -121,7 +122,7 @@ jobs:
               with:
                 type: deployment
                 operation: create
-                name: azsql-${{ github.run_number }}-${{ github.run_attempt }}
+                name: azsql-${{ github.run_id }}-${{ github.run_attempt }}
                 scope: resourceGroup
                 subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
                 resource-group-name: ${{ vars.AZURE_RESOURCE_GROUP }}
@@ -141,7 +142,8 @@ jobs:
                  ./infra/scripts/assign-directory-readers.sh ${{ steps.provision.outputs.identityPrincipalId }}
     migrate-database:
       if: github.event_name == 'push'
-
+      env:
+        FIREWALL_RULE_NAME: gh-runner-${{github.run_id}}-${{github.run_attempt}}
       needs: deploy-sql
       runs-on: ubuntu-latest
       steps:
@@ -158,12 +160,31 @@ jobs:
             client-id: ${{ vars.AZURE_PIPELINE_CLIENT_ID }}
             tenant-id: ${{ vars.AZURE_TENANT_ID }}
             subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        - name: Get runner public IP
+          id: GetRunnerIP
+          run: echo "ip=$(curl -s https://api.ipify.org)" >> $GITHUB_OUTPUT
+        - name: Open firewall for runner
+          run: |
+            az sql server firewall-rule create \
+              --resource-group ${{ vars.AZURE_RESOURCE_GROUP }} \
+              --server ${{ needs.deploy-sql.outputs.sqlServerName }} \
+              --name ${{ env.FIREWALL_RULE_NAME }} \
+              --start-ip-address ${{ steps.GetRunnerIP.outputs.ip }} \
+              --end-ip-address ${{ steps.GetRunnerIP.outputs.ip }}
+            sleep 30
         - name: Run EF Core Migration Bundle
           env:
             ConnectionStrings__Database: ${{ needs.deploy-sql.outputs.connectionString }}
           run: |
             chmod +x ./efbundle
             ./efbundle 
+        - name: Close firewall for runner
+          if: always()
+          run: |
+            az sql server firewall-rule delete \
+              --resource-group ${{ vars.AZURE_RESOURCE_GROUP }} \
+              --server ${{ needs.deploy-sql.outputs.sqlServerName }} \
+              --name ${{ env.FIREWALL_RULE_NAME }}
     
     deploy-app-identity:
       if: github.event_name == 'push'
@@ -193,7 +214,7 @@ jobs:
           with:
               type: deployment
               operation: create
-              name: azIdentity-${{ github.run_number }}-${{ github.run_attempt }}
+              name: azIdentity-${{ github.run_id }}-${{ github.run_attempt }}
               scope: resourceGroup
               subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
               resource-group-name: ${{ vars.AZURE_RESOURCE_GROUP }}
@@ -233,7 +254,7 @@ jobs:
               with:
                 type: deployment
                 operation: create
-                name: app-${{ github.run_number }}-${{ github.run_attempt }}
+                name: app-${{ github.run_id }}-${{ github.run_attempt }}
                 scope: resourceGroup
                 subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
                 resource-group-name: ${{ vars.AZURE_RESOURCE_GROUP }}
