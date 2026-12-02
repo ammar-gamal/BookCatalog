@@ -10,6 +10,7 @@ on:
     pull_request:
         branches:
             - main
+    workflow_dispatch:
 
 env:
     API_IMAGE: ${{ vars.DOCKER_USERNAME }}/bookcatalog-api:${{ github.sha }}
