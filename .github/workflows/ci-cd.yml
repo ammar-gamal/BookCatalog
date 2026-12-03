@@ -106,11 +106,12 @@ jobs:
       with:
         ENVIRONMENT_TYPE: Staging
         API_IMAGE: ${{ vars.DOCKER_USERNAME }}/bookcatalog-api:${{ github.sha }}
-    deploy-production:
-      needs: [docker, deploy-staging]
-      if: github.event_name == 'push'
-      uses: ./.github/workflows/deploy.yml
-      with:
-        ENVIRONMENT_TYPE: Production
-        API_IMAGE: ${{ vars.DOCKER_USERNAME }}/bookcatalog-api:${{ github.sha }}
+    # Comment out because my azure subscription is free and not allow to create more than 1 Container App Environments
+    # deploy-production:
+    #   needs: [docker, deploy-staging]
+    #   if: github.event_name == 'push'
+    #   uses: ./.github/workflows/deploy.yml
+    #   with:
+    #     ENVIRONMENT_TYPE: Production
+    #     API_IMAGE: ${{ vars.DOCKER_USERNAME }}/bookcatalog-api:${{ github.sha }}
       
