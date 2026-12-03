@@ -27,7 +27,7 @@ I am using an Application Registration for the pipeline and configuring OIDC aut
 
 The pipeline needs permissions to create and manage Azure resources, such as the SQL Server, SQL Database, managed identity, and Azure Container App.
 
-That is why I assign the `Contributor` role to the pipeline application at the Resource Group scope.
+That is why I assign the `Contributor` role to the pipeline application at the Resource Group scope and `Role Based Access Control Administrator` to assign RBAC roles to another identities (assing Storage Blob Contriubtor to app's identity).
 
 ### 3. Assigning Directory Readers to the SQL Server identity
 
