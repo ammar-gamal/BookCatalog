@@ -98,3 +98,5 @@ resource api 'Microsoft.App/containerApps@2026-01-01' = {
     }
   }
 }
+
+output apiUrl string = api.properties.configuration.ingress.fqdn
