@@ -1,0 +1,187 @@
+on:
+    workflow_call:
+        inputs:
+            ENVIRONMENT_TYPE: 
+                type: string
+                required: true
+            API_IMAGE:
+                type: string
+                required: true
+
+jobs:
+    deploy-sql: 
+        environment: ${{ inputs.ENVIRONMENT_TYPE }}
+        name: Deploy SQL Server and Database 
+        runs-on: ubuntu-latest
+        outputs:
+          sqlServerFqdn: ${{ steps.provision.outputs.sqlServerFqdn }}
+          sqlServerName: ${{ steps.provision.outputs.sqlServerName}}
+          databaseName: ${{ steps.provision.outputs.databaseName }}
+          connectionString: ${{ steps.provision.outputs.connectionString }}
+        steps:
+            - name: Checkout Code
+              uses: actions/checkout@v4
+            - name: Login to Azure
+              uses: azure/login@v2
+              with:
+                client-id: ${{ vars.AZURE_PIPELINE_CLIENT_ID}}
+                tenant-id: ${{ vars.AZURE_TENANT_ID }}
+                subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+            - name: Azure SQL Server and Database Provisioning
+              id: provision
+              uses: azure/bicep-deploy@v2
+              with:
+                type: deployment
+                operation: create
+                name: azsql-${{ github.run_id }}-${{ github.run_attempt }}
+                scope: resourceGroup
+                subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+                resource-group-name: ${{ vars.AZURE_RESOURCE_GROUP }}
+                template-file: ./infra/sql-database.bicep
+                parameters: |
+                  {
+                    "sqlServerPrincipleType": "${{ vars.SQL_SERVER_ENTRA_ADMIN_PRINCIPAL_TYPE }}",
+                    "sqlServerAdminLogin": "${{ vars.SQL_SERVER_ENTRA_ADMIN_LOGIN }}",
+                    "sqlServerAdminObjectId": "${{ vars.SQL_SERVER_ENTRA_ADMIN_OBJECT_ID }}",
+                    "applicationName": "${{ vars.APP_NAME }}"
+                  }
+            - name: Assign Directory Readers role to SQL Server identity
+              uses: azure/cli@v2
+              with:
+                inlineScript: |
+                 chmod +x ./infra/scripts/assign-directory-readers.sh
+                 ./infra/scripts/assign-directory-readers.sh ${{ steps.provision.outputs.identityPrincipalId }}
+    migrate-database:
+      environment: ${{ inputs.ENVIRONMENT_TYPE }}  
+      env:
+        FIREWALL_RULE_NAME: gh-runner-${{github.run_id}}-${{github.run_attempt}}
+      needs: deploy-sql
+      runs-on: ubuntu-latest
+      steps:
+        - name: Checkout Code
+          uses: actions/checkout@v4
+        - name: Download Publish Artifact
+          uses: actions/download-artifact@v4
+          with:
+            name: migration-bundle
+            path: .
+        - name: Login to Azure
+          uses: azure/login@v2
+          with:
+            client-id: ${{ vars.AZURE_PIPELINE_CLIENT_ID }}
+            tenant-id: ${{ vars.AZURE_TENANT_ID }}
+            subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        - name: Get runner public IP
+          id: GetRunnerIP
+          run: echo "ip=$(curl -s https://api.ipify.org)" >> $GITHUB_OUTPUT
+        - name: Open firewall for runner
+          run: |
+            az sql server firewall-rule create \
+              --resource-group ${{ vars.AZURE_RESOURCE_GROUP }} \
+              --server ${{ needs.deploy-sql.outputs.sqlServerName }} \
+              --name ${{ env.FIREWALL_RULE_NAME }} \
+              --start-ip-address ${{ steps.GetRunnerIP.outputs.ip }} \
+              --end-ip-address ${{ steps.GetRunnerIP.outputs.ip }}
+            sleep 30
+        - name: Run EF Core Migration Bundle
+          env:
+            ConnectionStrings__Database: ${{ needs.deploy-sql.outputs.connectionString }}
+          run: |
+            chmod +x ./efbundle
+            ./efbundle 
+        - name: Close firewall for runner
+          if: always()
+          run: |
+            az sql server firewall-rule delete \
+              --resource-group ${{ vars.AZURE_RESOURCE_GROUP }} \
+              --server ${{ needs.deploy-sql.outputs.sqlServerName }} \
+              --name ${{ env.FIREWALL_RULE_NAME }}    
+    deploy-app-identity:
+      environment: ${{ inputs.ENVIRONMENT_TYPE }}
+
+      needs: deploy-sql
+      runs-on: ubuntu-latest
+
+      outputs:
+        identityName: ${{ steps.deploy-identity.outputs.identityName}}
+        identityId: ${{ steps.deploy-identity.outputs.identityId}}
+        identityPrincipalId: ${{ steps.deploy-identity.outputs.identityPrincipalId}}
+        identityClientId: ${{ steps.deploy-identity.outputs.identityClientId}}
+      steps:
+        - name: Checkout Code
+          uses: actions/checkout@v4
+
+        - name: Login to Azure
+          uses: azure/login@v2
+          with:
+            client-id: ${{ vars.AZURE_PIPELINE_CLIENT_ID }}
+            tenant-id: ${{ vars.AZURE_TENANT_ID }}
+            subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+        - name: Deploy managed identity
+          id: deploy-identity
+          uses: azure/bicep-deploy@v2
+          with:
+              type: deployment
+              operation: create
+              name: azIdentity-${{ github.run_id }}-${{ github.run_attempt }}
+              scope: resourceGroup
+              subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+              resource-group-name: ${{ vars.AZURE_RESOURCE_GROUP }}
+              template-file: ./infra/identity.bicep
+              parameters: |
+                {
+                  "applicationName": "${{ vars.APP_NAME }}"
+                }    
+        - name: Create a database login for the managed identity
+          uses: azure/sql-action@v2.3
+          with:
+            connection-string: ${{ needs.deploy-sql.outputs.connectionString }}
+            path: ./infra/scripts/create-db-user-and-grant-roles.sql
+            arguments: '-v IdentityName="${{ steps.deploy-identity.outputs.identityName }}" IdentityObjectId="${{ steps.deploy-identity.outputs.identityPrincipalId }}"'
+    deploy-app:
+        environment: 
+          name: ${{ inputs.ENVIRONMENT_TYPE }}
+          url: ${{ steps.deploy-app.outputs.apiUrl }}
+        needs: [deploy-sql,deploy-app-identity, migrate-database]
+        runs-on: ubuntu-latest
+        env:
+          SQL_SERVER_FQDN: ${{ needs.deploy-sql.outputs.sqlServerFqdn }}
+          SQL_DATABASE_NAME: ${{ needs.deploy-sql.outputs.databaseName }}
+          APP_IDENTITY_CLIENT_ID: ${{ needs.deploy-app-identity.outputs.identityClientId }}
+          APP_IDENTITY_ID: ${{ needs.deploy-app-identity.outputs.identityId }}
+          APP_IDENTITY_PRINCIPAL_ID: ${{ needs.deploy-app-identity.outputs.identityPrincipalId}}
+        steps:
+            - name: Checkout Code
+              uses: actions/checkout@v4
+            - name: Login to Azure
+              uses: azure/login@v2
+              with:
+                client-id: ${{ vars.AZURE_PIPELINE_CLIENT_ID }}
+                tenant-id: ${{ vars.AZURE_TENANT_ID }}
+                subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+            - name: Deploy Application to Azure Container App
+              id: deploy-app
+              uses: azure/bicep-deploy@v2 #Using Bicep deployments, bicep outputs are exposed automatically as steps output
+              with:
+                type: deployment
+                operation: create
+                name: app-${{ github.run_id }}-${{ github.run_attempt }}
+                scope: resourceGroup
+                subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+                resource-group-name: ${{ vars.AZURE_RESOURCE_GROUP }}
+                template-file: ./infra/main.bicep
+                parameters: |
+                  {
+                    "apiImage": "${{ inputs.API_IMAGE }}",
+                    "applicationName": "${{ vars.APP_NAME }}",
+                    "connectionString": "Server=tcp:${{ env.SQL_SERVER_FQDN }},1433;Database=${{ env.SQL_DATABASE_NAME }};Authentication=Active Directory Managed Identity;User Id=${{ env.APP_IDENTITY_CLIENT_ID }};",
+                    "applicationManagedIdentityId": "${{ env.APP_IDENTITY_ID }}",
+                    "applicationManagedIdentityClientId": "${{env.APP_IDENTITY_CLIENT_ID}}",
+                    "applicationManagedIdentityPrincipalId": "${{env.APP_IDENTITY_PRINCIPAL_ID}}"
+                  }
+            - name: Set Step Summary
+              run: |
+                echo "## Application Deployment Summary" >> $GITHUB_STEP_SUMMARY
+                echo "### API URL: ${{ steps.deploy-app.outputs.apiUrl }}" >> $GITHUB_STEP_SUMMARY 
+                echo "### SWAGGER URL: ${{ steps.deploy-app.outputs.swaggerUrl }}" >> $GITHUB_STEP_SUMMARY 

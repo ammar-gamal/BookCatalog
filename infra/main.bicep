@@ -98,3 +98,6 @@ resource api 'Microsoft.App/containerApps@2026-01-01' = {
     }
   }
 }
+
+output apiUrl string = 'https://${api.properties.configuration.ingress.fqdn}'
+output swaggerUrl string = 'https://${api.properties.configuration.ingress.fqdn}/swagger'

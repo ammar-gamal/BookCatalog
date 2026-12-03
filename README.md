@@ -1,6 +1,9 @@
 # BookCatalog
 
-> 📖 **Note:** For deep architectural decisions, layer breakdowns, and evolutionary details, refer to the [Design Document](docs/DESIGN.md).
+> 📖 **Notes:**
+>
+> - For deep architectural decisions, layer breakdowns, and evolutionary details, refer to the [Design Document](docs/DESIGN.md).
+> - For CI/CD pipeline design decisions and Azure prerequisites, refer to the [CI/CD Design Document](docs/CI-CD_DESIGN.md).
 
 ## Table of Contents
 

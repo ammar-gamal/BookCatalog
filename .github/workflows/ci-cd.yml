@@ -10,9 +10,10 @@ on:
     pull_request:
         branches:
             - main
+    workflow_dispatch:
 
 env:
-    API_IMAGE: ${{ secrets.DOCKER_USERNAME }}/bookcatalog-api:${{ github.sha }}
+    API_IMAGE: ${{ vars.DOCKER_USERNAME }}/bookcatalog-api:${{ github.sha }}
 
 permissions:
     id-token: write  
@@ -87,7 +88,7 @@ jobs:
         - name: Login to Docker Hub
           uses: docker/login-action@v3
           with:
-            username: ${{ secrets.DOCKER_USERNAME }}
+            username: ${{ vars.DOCKER_USERNAME }}
             password: ${{ secrets.DOCKER_TOKEN }}
 
         - name: Build and Push API Image
@@ -97,175 +98,20 @@ jobs:
             context: ./infra
             push: true
             tags: ${{ env.API_IMAGE }}
-    deploy-sql: 
-        if: github.event_name == 'push'
-        name: Deploy SQL Server and Database 
-        runs-on: ubuntu-latest
-        outputs:
-          sqlServerFqdn: ${{ steps.provision.outputs.sqlServerFqdn }}
-          sqlServerName: ${{ steps.provision.outputs.sqlServerName}}
-          databaseName: ${{ steps.provision.outputs.databaseName }}
-          connectionString: ${{ steps.provision.outputs.connectionString }}
-        needs: docker
-        steps:
-            - name: Checkout Code
-              uses: actions/checkout@v4
-            - name: Login to Azure
-              uses: azure/login@v2
-              with:
-                client-id: ${{ vars.AZURE_PIPELINE_CLIENT_ID }}
-                tenant-id: ${{ vars.AZURE_TENANT_ID }}
-                subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-            - name: Azure SQL Server and Database Provisioning
-              id: provision
-              uses: azure/bicep-deploy@v2
-              with:
-                type: deployment
-                operation: create
-                name: azsql-${{ github.run_id }}-${{ github.run_attempt }}
-                scope: resourceGroup
-                subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-                resource-group-name: ${{ vars.AZURE_RESOURCE_GROUP }}
-                template-file: ./infra/sql-database.bicep
-                parameters: |
-                  {
-                    "sqlServerPrincipleType": "${{ vars.SQL_SERVER_ENTRA_ADMIN_PRINCIPAL_TYPE }}",
-                    "sqlServerAdminLogin": "${{ vars.SQL_SERVER_ENTRA_ADMIN_LOGIN }}",
-                    "sqlServerAdminObjectId": "${{ vars.SQL_SERVER_ENTRA_ADMIN_OBJECT_ID }}",
-                    "applicationName": "${{ vars.APP_NAME }}"
-                  }
-            - name: Assign Directory Readers role to SQL Server identity
-              uses: azure/cli@v2
-              with:
-                inlineScript: |
-                 chmod +x ./infra/scripts/assign-directory-readers.sh
-                 ./infra/scripts/assign-directory-readers.sh ${{ steps.provision.outputs.identityPrincipalId }}
-    migrate-database:
-      if: github.event_name == 'push'
-      env:
-        FIREWALL_RULE_NAME: gh-runner-${{github.run_id}}-${{github.run_attempt}}
-      needs: deploy-sql
-      runs-on: ubuntu-latest
-      steps:
-        - name: Checkout Code
-          uses: actions/checkout@v4
-        - name: Download Publish Artifact
-          uses: actions/download-artifact@v4
-          with:
-            name: migration-bundle
-            path: .
-        - name: Login to Azure
-          uses: azure/login@v2
-          with:
-            client-id: ${{ vars.AZURE_PIPELINE_CLIENT_ID }}
-            tenant-id: ${{ vars.AZURE_TENANT_ID }}
-            subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-        - name: Get runner public IP
-          id: GetRunnerIP
-          run: echo "ip=$(curl -s https://api.ipify.org)" >> $GITHUB_OUTPUT
-        - name: Open firewall for runner
-          run: |
-            az sql server firewall-rule create \
-              --resource-group ${{ vars.AZURE_RESOURCE_GROUP }} \
-              --server ${{ needs.deploy-sql.outputs.sqlServerName }} \
-              --name ${{ env.FIREWALL_RULE_NAME }} \
-              --start-ip-address ${{ steps.GetRunnerIP.outputs.ip }} \
-              --end-ip-address ${{ steps.GetRunnerIP.outputs.ip }}
-            sleep 30
-        - name: Run EF Core Migration Bundle
-          env:
-            ConnectionStrings__Database: ${{ needs.deploy-sql.outputs.connectionString }}
-          run: |
-            chmod +x ./efbundle
-            ./efbundle 
-        - name: Close firewall for runner
-          if: always()
-          run: |
-            az sql server firewall-rule delete \
-              --resource-group ${{ vars.AZURE_RESOURCE_GROUP }} \
-              --server ${{ needs.deploy-sql.outputs.sqlServerName }} \
-              --name ${{ env.FIREWALL_RULE_NAME }}
     
-    deploy-app-identity:
+    deploy-staging:
+      needs: docker
       if: github.event_name == 'push'
-
-      needs: deploy-sql
-      runs-on: ubuntu-latest
-
-      outputs:
-        identityName: ${{ steps.deploy-identity.outputs.identityName}}
-        identityId: ${{ steps.deploy-identity.outputs.identityId}}
-        identityPrincipalId: ${{ steps.deploy-identity.outputs.identityPrincipalId}}
-        identityClientId: ${{ steps.deploy-identity.outputs.identityClientId}}
-      steps:
-        - name: Checkout Code
-          uses: actions/checkout@v4
-
-        - name: Login to Azure
-          uses: azure/login@v2
-          with:
-            client-id: ${{ vars.AZURE_PIPELINE_CLIENT_ID }}
-            tenant-id: ${{ vars.AZURE_TENANT_ID }}
-            subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
-        - name: Deploy managed identity
-          id: deploy-identity
-          uses: azure/bicep-deploy@v2
-          with:
-              type: deployment
-              operation: create
-              name: azIdentity-${{ github.run_id }}-${{ github.run_attempt }}
-              scope: resourceGroup
-              subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-              resource-group-name: ${{ vars.AZURE_RESOURCE_GROUP }}
-              template-file: ./infra/identity.bicep
-              parameters: |
-                {
-                  "applicationName": "${{ vars.APP_NAME }}"
-                }    
-        - name: Create a database login for the managed identity
-          uses: azure/sql-action@v2.3
-          with:
-            connection-string: ${{ needs.deploy-sql.outputs.connectionString }}
-            path: ./infra/scripts/create-db-user-and-grant-roles.sql
-            arguments: '-v IdentityName="${{ steps.deploy-identity.outputs.identityName }}" IdentityObjectId="${{ steps.deploy-identity.outputs.identityPrincipalId }}"'
-            
-    deploy-app:
-        if: github.event_name == 'push'
-        needs: [deploy-sql,deploy-app-identity, migrate-database]
-        runs-on: ubuntu-latest
-        env:
-          SQL_SERVER_FQDN: ${{ needs.deploy-sql.outputs.sqlServerFqdn }}
-          SQL_DATABASE_NAME: ${{ needs.deploy-sql.outputs.databaseName }}
-          APP_IDENTITY_CLIENT_ID: ${{ needs.deploy-app-identity.outputs.identityClientId }}
-          APP_IDENTITY_ID: ${{ needs.deploy-app-identity.outputs.identityId }}
-          APP_IDENTITY_PRINCIPAL_ID: ${{ needs.deploy-app-identity.outputs.identityPrincipalId}}
-        steps:
-            - name: Checkout Code
-              uses: actions/checkout@v4
-            - name: Login to Azure
-              uses: azure/login@v2
-              with:
-                client-id: ${{ vars.AZURE_PIPELINE_CLIENT_ID }}
-                tenant-id: ${{ vars.AZURE_TENANT_ID }}
-                subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-            - name: Deploy Application to Azure Container App
-              uses: azure/bicep-deploy@v2
-              with:
-                type: deployment
-                operation: create
-                name: app-${{ github.run_id }}-${{ github.run_attempt }}
-                scope: resourceGroup
-                subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-                resource-group-name: ${{ vars.AZURE_RESOURCE_GROUP }}
-                template-file: ./infra/main.bicep
-                parameters: |
-                  {
-                    "apiImage": "${{ env.API_IMAGE }}",
-                    "applicationName": "${{ vars.APP_NAME }}",
-                    "connectionString": "Server=tcp:${{ env.SQL_SERVER_FQDN }},1433;Database=${{ env.SQL_DATABASE_NAME }};Authentication=Active Directory Managed Identity;User Id=${{ env.APP_IDENTITY_CLIENT_ID }};",
-                    "applicationManagedIdentityId": "${{ env.APP_IDENTITY_ID }}",
-                    "applicationManagedIdentityClientId": "${{env.APP_IDENTITY_CLIENT_ID}}",
-                    "applicationManagedIdentityPrincipalId": "${{env.APP_IDENTITY_PRINCIPAL_ID}}"
-                  }
-          
+      uses: ./.github/workflows/deploy.yml
+      with:
+        ENVIRONMENT_TYPE: Staging
+        API_IMAGE: ${{ vars.DOCKER_USERNAME }}/bookcatalog-api:${{ github.sha }}
+    # Comment out because my azure subscription is free and not allow to create more than 1 Container App Environments
+    # deploy-production:
+    #   needs: [docker, deploy-staging]
+    #   if: github.event_name == 'push'
+    #   uses: ./.github/workflows/deploy.yml
+    #   with:
+    #     ENVIRONMENT_TYPE: Production
+    #     API_IMAGE: ${{ vars.DOCKER_USERNAME }}/bookcatalog-api:${{ github.sha }}
+      
