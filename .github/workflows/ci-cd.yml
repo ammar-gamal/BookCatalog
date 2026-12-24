@@ -70,7 +70,7 @@ jobs:
                 if-no-files-found: error
                 retention-days: 1
     docker:
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         name: Build and Push Docker Image
         runs-on: ubuntu-latest
         needs: build-test-publish
@@ -101,7 +101,7 @@ jobs:
     
     deploy-staging:
       needs: docker
-      if: github.event_name == 'push'
+      if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
       uses: ./.github/workflows/deploy.yml
       with:
         ENVIRONMENT_TYPE: Staging
@@ -109,7 +109,7 @@ jobs:
     # Comment out because my azure subscription is free and not allow to create more than 1 Container App Environments
     # deploy-production:
     #   needs: [docker, deploy-staging]
-    #   if: github.event_name == 'push'
+    #   if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     #   uses: ./.github/workflows/deploy.yml
     #   with:
     #     ENVIRONMENT_TYPE: Production
